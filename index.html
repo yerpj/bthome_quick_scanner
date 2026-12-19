@@ -5,8 +5,6 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
 <meta name="theme-color" content="#070a10">
 <title>Radar BTHome</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap">
 <style>
 :root {
   color-scheme: dark;
@@ -226,6 +224,21 @@ body.filtering #fbar { transform: none; opacity: 1; pointer-events: auto; }
 .meta dt { color: var(--dim); }
 .meta dd { margin: 0; word-break: break-all; }
 
+#scanErr {
+  position: fixed; left: 50%; top: calc(env(safe-area-inset-top, 0px) + 64px); z-index: 35; transform: translateX(-50%);
+  width: min(560px, calc(100% - 20px)); max-height: calc(100% - 90px); overflow: auto;
+  background: #2a1820; border: 1px solid var(--bad); border-radius: 14px; padding: 12px 14px; font-size: 14px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .5);
+}
+#scanErr h3 { margin: 0 0 6px; font-size: 15px; color: var(--bad); }
+#scanErr p { margin: 6px 0; }
+#scanErr ol { margin: 6px 0; padding-left: 20px; }
+#scanErr li { margin: 3px 0; }
+#scanErr .exact { display: block; margin: 8px 0; padding: 6px 8px; border-radius: 8px; background: rgba(0, 0, 0, .35);
+  font-family: var(--mono); font-size: 12px; word-break: break-word; color: var(--warn); }
+#scanErr .acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+#scanErr.paused { background: #1d2636; border-color: var(--warn); }
+#scanErr.paused h3 { color: var(--warn); }
 #toast {
   position: fixed; left: 50%; bottom: calc(env(safe-area-inset-bottom, 0px) + 20px); z-index: 40;
   transform: translate(-50%, 30px); opacity: 0; transition: .3s; max-width: calc(100% - 32px);
@@ -251,6 +264,16 @@ body.filtering #fbar { transform: none; opacity: 1; pointer-events: auto; }
   <button class="btn" id="bArrange" title="Ranger en grille"></button>
   <button class="btn primary" id="bScan"><span class="dot"></span><span>Écouter</span></button>
 </header>
+
+<div id="scanErr" role="alert" hidden>
+  <h3 id="seTitle"></h3>
+  <div id="seBody"></div>
+  <code class="exact" id="seExact"></code>
+  <div class="acts">
+    <button class="btn primary" id="scanRetry">Réessayer</button>
+    <button class="btn" id="scanPerm" hidden>Autoriser Chrome à chercher les appareils</button>
+  </div>
+</div>
 
 <div id="fbar">
   <label class="fsearch">
@@ -816,7 +839,7 @@ const sky = (() => {
     g.strokeStyle = "rgba(70,230,193,.06)"; g.lineWidth = 1;
     for (let r = 80; r < R; r += 90) { g.beginPath(); g.arc(cx, cy, r, 0, 7); g.stroke(); }
     // sweep
-    if (scanning) {
+    if (scanState === "active") {
       const a = (t / 2600) % (Math.PI * 2);
       const sw = g.createConicGradient ? g.createConicGradient(a - .9, cx, cy) : null;
       if (sw) {
@@ -853,7 +876,18 @@ const sky = (() => {
 /* ======================================================================
    Bluetooth scanning (Web Bluetooth Scanning API: Chrome/Edge on Android and Windows)
    ====================================================================== */
-let scanning = false, scanHandle = null, wakeLock = null, total = 0, scanStart = 0, restarting = false;
+// What the user asked for (scanWanted: from "Écouter" until "Arrêter") is kept apart from what is really
+// happening (scanState), so the page never claims to listen when no scan is running.
+//   idle      : stopped by the user
+//   starting  : requestLEScan() in progress (permission prompt possibly shown)
+//   active    : a BluetoothLEScan is running
+//   paused    : the scan stopped by itself; Chrome needs a user gesture to reopen it
+//   failed    : the browser refused to start the scan (scanError holds the exact error)
+let scanWanted = false, scanState = "idle", scanHandle = null, wakeLock = null, total = 0, scanStart = 0;
+let opening = null, scanGen = 0, scanError = null, everActive = false;
+// set when Chromium may have dropped the scan without telling the page (hidden page, lost focus)
+let lostAt = 0, lostHard = false, lastAdvAt = 0;
+const ANDROID = /Android/i.test(navigator.userAgent);
 const bScan = document.getElementById("bScan");
 const UUIDS = [UUID_V2, UUID_V1, UUID_V1_ENC].map(n => [n, uuid128(n)]);
 
@@ -861,7 +895,7 @@ function onAdv(ev) {
   for (const [n, u] of UUIDS) {
     const dv = ev.serviceData && ev.serviceData.get(u);
     if (!dv) continue;
-    total++;
+    total++; lastAdvAt = Date.now();
     // advertised local name only: device.name can be a stale OS cache
     ingest({ id: ev.device.id, name: ev.name, rssi: ev.rssi ?? 0, uuid: n, bytes: new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength) });
   }
@@ -869,76 +903,289 @@ function onAdv(ev) {
 
 const SCAN_OPTS = { acceptAllAdvertisements: true, keepRepeatedDevices: true };
 const RESTART_MS = 20 * 60 * 1000; // Android throttles unfiltered scans after 30 min
+const BLUR_GRACE_MS = 60 * 1000;     // lost focus: the scan is presumed lost if no packet arrives meanwhile
+
+function setScanState(s) {
+  scanState = s;
+  if (s === "active") { everActive = true; keepAwake(); }
+  if (s === "failed") releaseAwake(); // nothing listens: the screen may turn off
+  setScanUI();
+}
+const scanRunning = () => !!(scanHandle && scanHandle.active !== false);
 
 async function startScan() {
   if (!navigator.bluetooth || !navigator.bluetooth.requestLEScan) {
     toast("Écoute Bluetooth indisponible dans ce navigateur : voir les instructions à l'écran.");
     showHint(true);
+    if (navigator.bluetooth) showScanError({ name: "TypeError", message: "navigator.bluetooth.requestLEScan is not a function" });
     return;
   }
-  try {
-    if (navigator.bluetooth.getAvailability && !(await navigator.bluetooth.getAvailability())) {
-      toast(ANDROID ? "Bluetooth désactivé : active-le, puis réessaie." : "Aucun Bluetooth disponible : active-le dans les paramètres Windows, puis réessaie.");
-      return;
-    }
-  } catch (e) {}
+  scanWanted = true; everActive = false; scanError = null; scanGen++; opening = null;
   navigator.bluetooth.removeEventListener("advertisementreceived", onAdv);
   navigator.bluetooth.addEventListener("advertisementreceived", onAdv);
-  scanning = true; setScanUI();
+  // requestLEScan is called right away, while Chrome still sees the tap as a user gesture
   if (await openScan()) toast("Écoute en cours : elle ne s'arrête qu'avec le bouton Arrêter.");
-  else toast("L'écoute n'a pas pu démarrer, nouvel essai automatique…");
   keepAwake();
 }
-// (re)opens the scan; the user's "Écouter" choice stays until "Arrêter"
-async function openScan() {
-  try { scanHandle && scanHandle.active && scanHandle.stop(); } catch (e) {}
-  try {
-    scanHandle = await navigator.bluetooth.requestLEScan(SCAN_OPTS);
-    scanStart = Date.now();
+// (re)opens the scan. One request at a time. A running scan is stopped first: Chromium reuses an open discovery
+// session as long as one client remains, so "new before old" would never restart Android's scan.
+function openScan() {
+  if (opening) return opening;
+  const gen = scanGen;
+  try { scanHandle && scanHandle.stop(); } catch (e) {}
+  scanHandle = null; lostAt = 0; lostHard = false;
+  setScanState("starting");
+  let req;
+  try { req = navigator.bluetooth.requestLEScan(SCAN_OPTS); } catch (e) { req = Promise.reject(e); }
+  const p = req.then(h => {
+    if (gen !== scanGen || !scanWanted) { try { h.stop(); } catch (e) {} return false; } // "Arrêter" pressed meanwhile
+    opening = null;
+    scanHandle = h; scanStart = Date.now(); scanError = null;
+    hideScanError();
+    setScanState("active");
     return true;
-  } catch (e) {
-    scanHandle = null;
+  }, e => {
     console.warn("requestLEScan", e);
-    return false;
-  }
+    if (gen !== scanGen || !scanWanted) return false;
+    opening = null;
+    return onScanFailure(e).then(() => false);
+  });
+  opening = p;
+  return p;
 }
+async function onScanFailure(e) {
+  scanError = e;
+  setScanState("failed");
+  let available;
+  try { available = navigator.bluetooth.getAvailability ? await navigator.bluetooth.getAvailability() : undefined; } catch (x) {}
+  if (scanError !== e || !scanWanted) return; // superseded meanwhile
+  const r = showScanError(e, { available });
+  toast(r.title);
+}
+const errText = e => (e && e.name ? e.name : "Error") + (e && e.message ? ": " + e.message : "");
+/* ---- Explaining why the scan did not start: the exact browser error, in French, with what to do.
+   Names and messages are Chromium's (third_party/blink/renderer/modules/bluetooth/bluetooth_error.cc). */
+const PAGE_URL = "https://yerpj.github.io/bthome_quick_scanner/";
+const SITE_SETTINGS = "dans Chrome, touche l'icône à gauche de l'adresse (réglages du site) → <b>Autorisations</b> → <b>Réinitialiser les autorisations</b> (ou Chrome → ⋮ → Paramètres → <b>Paramètres des sites</b> → Bluetooth / Recherche Bluetooth → retire ce site des sites bloqués)";
+const FLAG_STEP = "ouvre <code>chrome://flags/#enable-experimental-web-platform-features</code>, choisis <b>Enabled</b>, puis relance Chrome (une mise à jour de Chrome peut l'avoir remis à zéro)";
+// "tap": a touch is enough to retry; "retry": the user must change something, then press "Réessayer"
+function scanErrorKind(e) {
+  return e && e.name === "SecurityError" && /user gesture/i.test(String(e.message || "")) ? "tap" : "retry";
+}
+function explainScanError(e, ctx = {}) {
+  const name = (e && e.name) || "Error", msg = String((e && e.message) || "");
+  const android = ctx.android ?? ANDROID;
+  const r = { title: "L'écoute n'a pas démarré", body: "", steps: [], perm: false, kind: scanErrorKind(e) };
+  if (name === "SecurityError" && /user gesture/i.test(msg)) {
+    r.title = "Touche l'écran pour (re)lancer l'écoute";
+    r.body = "Chrome n'autorise une page à démarrer l'écoute Bluetooth qu'au moment où l'on touche l'écran.";
+    r.steps = ["Touche n'importe où sur la page, ou le bouton <b>Réessayer</b>."];
+  } else if (name === "SecurityError" && /permissions policy/i.test(msg)) {
+    r.body = "La page est affichée à l'intérieur d'une autre page qui lui interdit le Bluetooth.";
+    r.steps = [`Ouvre la page directement : <b>${PAGE_URL}</b>`];
+  } else if (name === "SecurityError") {
+    r.body = "Chrome refuse le Bluetooth à cette page (adresse non sécurisée ou contexte interdit).";
+    r.steps = [`Ouvre la page directement, en HTTPS : <b>${PAGE_URL}</b>`];
+  } else if (name === "NotAllowedError" && /blocked/i.test(msg)) {
+    r.title = "La recherche Bluetooth est bloquée pour ce site";
+    r.body = "La recherche d'appareils Bluetooth a été bloquée pour ce site (réponse « Bloquer » donnée un jour à l'invite, ou réglage de Chrome).";
+    r.steps = [`Pour la débloquer, ${SITE_SETTINGS}.`, "Reviens sur la page et touche <b>Réessayer</b>, puis <b>Autoriser</b>."];
+  } else if (name === "NotAllowedError") {
+    r.body = "Chrome n'autorise pas le Bluetooth dans ce cadre.";
+    r.steps = [`Ouvre la page directement : <b>${PAGE_URL}</b>`];
+  } else if (name === "InvalidStateError" && /prompt/i.test(msg)) {
+    r.title = "Autorisation non donnée";
+    r.body = "La demande d'autorisation de Chrome a été fermée sans réponse.";
+    r.steps = ["Touche <b>Réessayer</b>, puis <b>Autoriser</b> dans la demande de Chrome."];
+  } else if (name === "InvalidStateError") {
+    r.body = "La page n'était plus active quand Chrome a répondu.";
+    r.steps = ["Recharge la page, puis touche <b>Écouter</b>."];
+  } else if (name === "NotFoundError" && ctx.available === false) {
+    r.title = "Bluetooth désactivé";
+    r.body = "Le Bluetooth est désactivé (ou Chrome ne le voit pas).";
+    r.steps = android
+      ? ["Active le <b>Bluetooth</b> (volet des réglages rapides).", "Active aussi la <b>Localisation</b>.", "Touche <b>Réessayer</b>."]
+      : ["Active le Bluetooth dans les paramètres de l'ordinateur.", "Touche <b>Réessayer</b>."];
+  } else if (name === "NotFoundError" && /adapter not available/i.test(msg)) {
+    r.title = android ? "Android refuse la recherche Bluetooth à Chrome" : "Recherche Bluetooth impossible";
+    r.body = android
+      ? "Le Bluetooth est allumé, mais Android n'a pas laissé Chrome lancer une recherche d'appareils. Cause la plus fréquente : Chrome n'a pas (ou plus) l'autorisation Android « Appareils à proximité », ou la localisation est coupée."
+      : "Chrome n'a pas pu lancer une recherche d'appareils Bluetooth.";
+    r.steps = android ? [
+      "Paramètres Android → <b>Applications</b> → <b>Chrome</b> → <b>Autorisations</b> → <b>Appareils à proximité</b> → <b>Autoriser</b> (ou touche le bouton ci-dessous : Chrome le demandera).",
+      "Active la <b>Localisation</b> (volet des réglages rapides) ; sur Android 11 ou plus ancien, autorise aussi la Localisation pour Chrome.",
+      "Vérifie que le <b>Bluetooth</b> est activé, reviens ici et touche <b>Réessayer</b>.",
+    ] : ["Vérifie que le Bluetooth de l'ordinateur est activé et qu'aucune autre application ne l'accapare.", "Touche <b>Réessayer</b>."];
+    r.perm = android;
+  } else if (name === "NotFoundError" && /Low Energy/i.test(msg)) {
+    r.body = "Le Bluetooth Low Energy n'est pas disponible (Bluetooth éteint, ou appareil sans BLE).";
+    r.steps = ["Active le Bluetooth, puis touche <b>Réessayer</b>."];
+  } else if (name === "NotFoundError" && /globally disabled/i.test(msg)) {
+    r.title = "Web Bluetooth désactivé dans Chrome";
+    r.body = "Le Bluetooth pour les pages web est désactivé dans cette version de Chrome.";
+    r.steps = [FLAG_STEP + ".", "Si l'erreur reste, mets Chrome à jour ou essaie Chrome Beta."];
+  } else if (name === "NotFoundError" && /(enterprise policy|has disabled Web Bluetooth)/i.test(msg)) {
+    r.title = "Web Bluetooth désactivé";
+    r.body = "Le Bluetooth pour les pages web a été désactivé par l'utilisateur ou par une règle d'administration (téléphone géré).";
+    r.steps = [`Vérifie ${SITE_SETTINGS}.`, "Sur un téléphone professionnel géré, demande à l'administrateur d'autoriser Web Bluetooth."];
+  } else if (name === "NotFoundError" && /not supported on this platform/i.test(msg)) {
+    r.body = "Ce navigateur ou ce système ne prend pas en charge Web Bluetooth.";
+    r.steps = ["Utilise Chrome sur Android ou Windows."];
+  } else if (name === "NotFoundError" || name === "NetworkError") {
+    r.body = /permission has been blocked/i.test(msg)
+      ? "L'autorisation Bluetooth est bloquée pour ce site."
+      : "Chrome n'a pas trouvé de Bluetooth utilisable.";
+    r.steps = [`Débloque le Bluetooth pour ce site : ${SITE_SETTINGS}.`, "Vérifie que le Bluetooth est activé, puis touche <b>Réessayer</b>."];
+  } else if (name === "NotSupportedError") {
+    r.title = "Écoute Bluetooth non prise en charge";
+    r.body = "Cette version de Chrome ne permet pas l'écoute des annonces Bluetooth (fonction expérimentale peut-être retirée ou désactivée).";
+    r.steps = [FLAG_STEP + ".", "Si l'erreur reste, essaie Chrome Beta ou Chrome sous Windows."];
+  } else if (/requestLEScan is not a function/.test(msg)) {
+    r.title = "Écoute Bluetooth absente de ce Chrome";
+    r.body = "Chrome n'expose pas la fonction d'écoute <code>requestLEScan</code> : elle est encore expérimentale et doit être activée.";
+    r.steps = [FLAG_STEP + ".", "Reviens ici et touche <b>Réessayer</b>."];
+  } else if (name === "TypeError") {
+    r.body = "Chrome a refusé les réglages d'écoute de la page (erreur interne de la page).";
+    r.steps = ["Recharge la page ; si l'erreur reste, signale-la avec l'erreur exacte ci-dessous."];
+  } else {
+    r.body = "Le navigateur a renvoyé une erreur inattendue.";
+    r.steps = ["Touche <b>Réessayer</b> ; si l'erreur reste, note l'erreur exacte ci-dessous."];
+  }
+  return r;
+}
+const scanErr = document.getElementById("scanErr");
+function showScanError(e, ctx) {
+  const r = explainScanError(e, ctx);
+  document.getElementById("seTitle").textContent = r.title;
+  document.getElementById("seBody").innerHTML = `<p>${r.body}</p>` + (r.steps.length ? `<ol>${r.steps.map(s => `<li>${s}</li>`).join("")}</ol>` : "");
+  document.getElementById("seExact").textContent = "Erreur exacte du navigateur : " + errText(e);
+  document.getElementById("scanPerm").hidden = !(r.perm && navigator.bluetooth && navigator.bluetooth.requestDevice);
+  scanErr.classList.toggle("paused", r.kind === "tap");
+  scanErr.hidden = false;
+  return r;
+}
+function hideScanError() { scanErr.hidden = true; }
+// the scan stopped without any browser error: say so, and that a touch restarts it
+function showScanPaused(why, exact) {
+  document.getElementById("seTitle").textContent = "Écoute interrompue : touche l'écran pour la relancer";
+  document.getElementById("seBody").innerHTML = `<p>${why} Chrome n'autorise une page à relancer l'écoute Bluetooth ` +
+    "qu'au moment où l'on touche l'écran.</p><ol><li>Touche n'importe où sur la page.</li></ol>";
+  document.getElementById("seExact").textContent = "Aucune erreur du navigateur : " + exact;
+  document.getElementById("scanPerm").hidden = true;
+  scanErr.classList.add("paused");
+  scanErr.hidden = false;
+}
+// requestLEScan never asks Android for Chrome's "Nearby devices" permission; the requestDevice() chooser does.
+// Opening it (and closing it without choosing anything) lets Android grant Chrome that permission.
+document.getElementById("scanPerm").onclick = async () => {
+  let err = null;
+  try { await navigator.bluetooth.requestDevice({ acceptAllDevices: true }); } catch (x) { err = x; }
+  if (err && !(err.name === "NotFoundError" && /cancel/i.test(err.message || ""))) {
+    showScanError(err, { available: true });
+    document.getElementById("seExact").textContent = "Erreur exacte du sélecteur d'appareils (requestDevice) : " + errText(err);
+    return;
+  }
+  document.getElementById("seTitle").textContent = "Maintenant, touche Réessayer";
+  document.getElementById("seBody").innerHTML = "<p>Le sélecteur d'appareils de Chrome s'est fermé : inutile d'y choisir un appareil. " +
+    "Si Android a demandé l'autorisation « Appareils à proximité » (ou la localisation) pour Chrome, elle est accordée. " +
+    "Touche <b>Réessayer</b> pour démarrer l'écoute. Si la même erreur revient, suis les étapes dans les paramètres Android.</p>";
+  document.getElementById("scanPerm").hidden = true;
+};
+document.getElementById("scanRetry").onclick = () => { if (!scanWanted) startScan(); else openScan(); };
+function releaseAwake() { const l = wakeLock; wakeLock = null; try { l && l.release(); } catch (e) {} }
+let awakeAsk = null; // one wake lock request at a time
 async function keepAwake() {
-  if (!scanning || document.visibilityState !== "visible" || (wakeLock && !wakeLock.released)) return;
+  if (awakeAsk || !scanWanted || scanState === "failed" || document.visibilityState !== "visible" || (wakeLock && !wakeLock.released)) return;
   try {
-    wakeLock = await navigator.wakeLock?.request("screen");
-    wakeLock?.addEventListener("release", () => setTimeout(keepAwake, 500));
-  } catch (e) {}
+    awakeAsk = navigator.wakeLock?.request("screen");
+    const l = await awakeAsk;
+    if (!l) return;
+    if (!scanWanted || scanState === "failed") { l.release(); return; } // stopped or failed meanwhile
+    wakeLock = l;
+    l.addEventListener("release", () => setTimeout(keepAwake, 500));
+  } catch (e) {} finally { awakeAsk = null; }
 }
 function stopScan() {
-  scanning = false;
+  scanWanted = false; scanError = null; hideScanError(); scanGen++; opening = null;
   try { scanHandle && scanHandle.stop(); } catch (e) {}
-  scanHandle = null; setScanUI();
-  try { wakeLock && wakeLock.release(); } catch (e) {} wakeLock = null;
+  scanHandle = null; setScanState("idle");
+  releaseAwake();
 }
 function setScanUI() {
-  bScan.classList.toggle("on", scanning);
-  bScan.lastElementChild.textContent = scanning ? "Arrêter" : "Écouter";
+  const st = scanWanted ? scanState : "idle";
+  document.body.dataset.scan = st;
+  bScan.classList.toggle("on", st === "active");
+  bScan.lastElementChild.textContent = scanWanted ? "Arrêter" : "Écouter";
   updateStat();
 }
-bScan.onclick = () => scanning ? stopScan() : startScan();
-// watchdog: restart the scan whenever it is no longer running, and periodically
-setInterval(async () => {
-  if (!scanning || restarting || document.visibilityState !== "visible") return;
-  const dead = !scanHandle || scanHandle.active === false;
-  if (!dead && Date.now() - scanStart < RESTART_MS) return;
-  restarting = true;
-  await openScan();
-  restarting = false;
-  keepAwake();
+bScan.onclick = () => scanWanted ? stopScan() : startScan();
+// Watchdog. Chrome only starts a scan during a user gesture (transient activation, checked by the renderer and
+// again by the browser), so a timer can never reopen it by itself: requestLEScan would fail with SecurityError.
+// The watchdog therefore notices a scan that stopped (return to the page, lost focus, Bluetooth turned off,
+// inactive scan) and reopens it as soon as there is a gesture: at the next touch anywhere on the page, or right
+// away if the user just touched it. Every 20 min the scan is renewed the same way.
+const gestureNow = () => !!(navigator.userActivation && navigator.userActivation.isActive);
+const renewDue = () => scanState === "active" && Date.now() - scanStart >= RESTART_MS;
+// Chromium drops the scan clients of a hidden page (WebBluetoothServiceImpl::OnVisibilityChanged) or of a tab
+// that lost focus, while BluetoothLEScan.active stays true. Hidden: the scan is lost. Lost focus: it is presumed
+// lost unless a packet arrives within BLUR_GRACE_MS.
+function markLost(hard) {
+  if (scanState !== "active") return;
+  if (!lostAt) lostAt = Date.now();
+  lostHard = lostHard || hard;
+}
+function pause(why, exact) {
+  try { scanHandle && scanHandle.stop(); } catch (e) {}
+  scanHandle = null; lostAt = 0; lostHard = false;
+  setScanState("paused");
+  showScanPaused(why, exact);
+}
+function checkScan() {
+  if (!scanWanted || scanState !== "active") return;
+  if (lostAt && !lostHard && lastAdvAt > lostAt) lostAt = 0; // packets still arrive: the scan is alive
+  if (!scanRunning()) pause("Le scan Bluetooth s'est arrêté (arrêt par Android ou par Chrome).",
+    "le scan Bluetooth est inactif (BluetoothLEScan.active = false).");
+  else if (lostAt && lostHard) pause("La page a été masquée (autre application, écran verrouillé) : Chrome a coupé l'écoute.",
+    "Chrome retire l'écoute Bluetooth des pages masquées.");
+  else if (lostAt && Date.now() - lostAt >= BLUR_GRACE_MS) pause("La page a perdu le focus (volet de notifications, autre fenêtre) et plus aucun paquet n'arrive.",
+    "Chrome retire l'écoute Bluetooth d'un onglet qui perd le focus.");
+}
+setInterval(() => {
+  if (!scanWanted || opening || document.visibilityState !== "visible") return;
+  checkScan();
+  if ((scanState === "paused" || renewDue()) && gestureNow()) openScan();
 }, 3000);
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && scanning) { scanHandle = null; keepAwake(); } // watchdog reopens it
+  if (!scanWanted) return;
+  if (document.visibilityState !== "visible") markLost(true);
+  else { checkScan(); keepAwake(); }
 });
+addEventListener("blur", () => { if (scanWanted) markLost(false); });
+addEventListener("focus", () => { if (scanWanted) checkScan(); });
+// Bluetooth turned off while listening: say so instead of claiming to listen
+if (navigator.bluetooth && navigator.bluetooth.addEventListener) navigator.bluetooth.addEventListener("availabilitychanged", ev => {
+  if (!scanWanted || ev.value !== false || (scanState !== "active" && scanState !== "starting")) return;
+  pause("Le Bluetooth a été désactivé : active-le, puis touche l'écran pour relancer l'écoute.",
+    "événement availabilitychanged (Bluetooth indisponible).");
+});
+// any touch on the page is a gesture Chrome accepts: use it to (re)open the scan when needed
+// (after an error that needs the user to change a setting, only "Réessayer" retries: no prompt at every touch)
+function onGesture(e) {
+  if (!scanWanted || opening || e.target.closest && e.target.closest("#bScan, #scanRetry, #scanPerm")) return;
+  checkScan();
+  const tapFixes = scanState === "failed" && scanError && scanErrorKind(scanError) === "tap";
+  if (scanState === "paused" || tapFixes || renewDue()) openScan();
+}
+document.addEventListener("click", onGesture, true);
+document.addEventListener("keydown", onGesture, true);
 
+const SCAN_WORDS = { idle: "à l'arrêt", starting: "démarrage…", active: "écoute", paused: "interrompue" };
 function updateStat() {
   const n = devices.size, shown = [...devices.values()].filter(d => d.el && !d.el.hidden).length;
+  const st = scanWanted ? scanState : "idle";
+  const word = st === "failed" ? (everActive ? "interrompue" : "non démarrée") : SCAN_WORDS[st];
   document.getElementById("stat").textContent =
-    (scanning ? "écoute" : "à l'arrêt") + ` · ${filterOn() ? shown + "/" : ""}${n} appareil${n > 1 ? "s" : ""}` + (total ? ` · ${total} paquets` : "");
+    word + ` · ${filterOn() ? shown + "/" : ""}${n} appareil${n > 1 ? "s" : ""}` + (total ? ` · ${total} paquets` : "");
 }
 
 /* ======================================================================
@@ -1051,7 +1298,6 @@ syncRssi();
 setInterval(() => { if (rssiOn()) applyFilter(); }, 1000);
 setInterval(() => { devices.forEach(d => d.el && renderFoot(d)); if (sheetDev) document.getElementById("shSub").textContent = `${sheetDev.count} paquet${sheetDev.count > 1 ? "s" : ""} · ${sheetDev.rssi} dBm · vu ${ago(sheetDev.seen)}`; }, 1000);
 
-const ANDROID = /Android/i.test(navigator.userAgent);
 function showHint(force) {
   const ok = navigator.bluetooth && navigator.bluetooth.requestLEScan;
   const h = document.getElementById("hint");
