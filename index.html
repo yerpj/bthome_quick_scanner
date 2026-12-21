@@ -881,10 +881,12 @@ const sky = (() => {
 //   idle      : stopped by the user
 //   starting  : requestLEScan() in progress (permission prompt possibly shown)
 //   active    : a BluetoothLEScan is running
-//   paused    : the scan stopped by itself; Chrome needs a user gesture to reopen it
+//   paused    : the scan stopped by itself; only the "Relancer l'écoute" button reopens it (Chrome needs a gesture,
+//               and after the page was hidden or lost focus it asks for the scanning permission again)
 //   failed    : the browser refused to start the scan (scanError holds the exact error)
 let scanWanted = false, scanState = "idle", scanHandle = null, wakeLock = null, total = 0, scanStart = 0;
-let opening = null, scanGen = 0, scanError = null, everActive = false;
+// opening: set while at least one requestLEScan is unanswered (pendingReqs of the current generation scanGen)
+let opening = null, openingAt = 0, pendingReqs = 0, scanGen = 0, scanError = null, everActive = false;
 // set when Chromium may have dropped the scan without telling the page (hidden page, lost focus)
 let lostAt = 0, lostHard = false, lastAdvAt = 0;
 const ANDROID = /Android/i.test(navigator.userAgent);
@@ -896,6 +898,9 @@ function onAdv(ev) {
     const dv = ev.serviceData && ev.serviceData.get(u);
     if (!dv) continue;
     total++; lastAdvAt = Date.now();
+    // paused, but the scan Chrome still reports active delivers packets: it is alive, listening goes on
+    if (scanState === "paused" && scanRunning()) { lostAt = 0; lostHard = false; hideScanError(); setScanState("active"); }
+    if (silenceShown && scanState === "active") hideScanError(); // packets are back
     // advertised local name only: device.name can be a stale OS cache
     ingest({ id: ev.device.id, name: ev.name, rssi: ev.rssi ?? 0, uuid: n, bytes: new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength) });
   }
@@ -903,12 +908,19 @@ function onAdv(ev) {
 
 const SCAN_OPTS = { acceptAllAdvertisements: true, keepRepeatedDevices: true };
 const RESTART_MS = 20 * 60 * 1000; // Android throttles unfiltered scans after 30 min
-const BLUR_GRACE_MS = 60 * 1000;     // lost focus: the scan is presumed lost if no packet arrives meanwhile
+const SILENCE_MS = 60 * 1000;       // after RESTART_MS of listening, this long without any packet: suggest renewing
+const NO_ANSWER_MS = 6000;          // a request still unanswered after this: explain it, offer to relaunch
+let silenceShown = false, listenSince = 0; // listenSince: first time the scan ran since "Écouter"
+// lost focus: Chromium drops the scan (OnWebContentsLostFocus); the page normally sees active = false at once.
+// Fallback if a Chrome version does not tell the page: the scan is presumed lost if no packet arrives meanwhile.
+const BLUR_GRACE_MS = 60 * 1000;
 
 function setScanState(s) {
   scanState = s;
-  if (s === "active") { everActive = true; keepAwake(); }
-  if (s === "failed") releaseAwake(); // nothing listens: the screen may turn off
+  if (s === "active") { everActive = true; listenSince = listenSince || Date.now(); keepAwake(); }
+  // failed: nothing listens and the user has something to fix, the screen may turn off. While paused or starting the
+  // screen stays on, so that the banner and its "Relancer l'écoute" button stay visible.
+  if (s === "failed") releaseAwake();
   setScanUI();
 }
 const scanRunning = () => !!(scanHandle && scanHandle.active !== false);
@@ -920,26 +932,35 @@ async function startScan() {
     if (navigator.bluetooth) showScanError({ name: "TypeError", message: "navigator.bluetooth.requestLEScan is not a function" });
     return;
   }
-  scanWanted = true; everActive = false; scanError = null; scanGen++; opening = null;
+  scanWanted = true; everActive = false; scanError = null; scanGen++; opening = null; pendingReqs = 0; listenSince = 0; lastAdvAt = 0;
   navigator.bluetooth.removeEventListener("advertisementreceived", onAdv);
   navigator.bluetooth.addEventListener("advertisementreceived", onAdv);
   // requestLEScan is called right away, while Chrome still sees the tap as a user gesture
   if (await openScan()) toast("Écoute en cours : elle ne s'arrête qu'avec le bouton Arrêter.");
   keepAwake();
 }
-// (re)opens the scan. One request at a time. A running scan is stopped first: Chromium reuses an open discovery
-// session as long as one client remains, so "new before old" would never restart Android's scan.
+// (re)opens the scan, unless a request is already unanswered. A running scan is stopped first: Chromium reuses an
+// open discovery session as long as one client remains, so "new before old" would never restart Android's scan.
 function openScan() {
-  if (opening) return opening;
+  return opening || sendScanRequest();
+}
+// sends one requestLEScan. Several may be unanswered (see relaunch()): the first one Chrome accepts is kept, the
+// others are stopped when they are accepted; a refusal is only shown when no other request is still unanswered.
+function sendScanRequest() {
   const gen = scanGen;
   try { scanHandle && scanHandle.stop(); } catch (e) {}
   scanHandle = null; lostAt = 0; lostHard = false;
+  const bannerUp = !scanErr.hidden; // a banner is shown: replace it, never leave a stale "interrompue" up
   setScanState("starting");
+  openingAt = Date.now();
+  if (bannerUp) showScanStarting(true);
   let req;
   try { req = navigator.bluetooth.requestLEScan(SCAN_OPTS); } catch (e) { req = Promise.reject(e); }
+  pendingReqs++;
   const p = req.then(h => {
-    if (gen !== scanGen || !scanWanted) { try { h.stop(); } catch (e) {} return false; } // "Arrêter" pressed meanwhile
-    opening = null;
+    // "Arrêter" pressed, request abandoned, or another request already accepted meanwhile
+    if (gen !== scanGen || !scanWanted) { try { h.stop(); } catch (e) {} return false; }
+    scanGen++; opening = null; pendingReqs = 0; // the other unanswered requests are now stale
     scanHandle = h; scanStart = Date.now(); scanError = null;
     hideScanError();
     setScanState("active");
@@ -947,6 +968,7 @@ function openScan() {
   }, e => {
     console.warn("requestLEScan", e);
     if (gen !== scanGen || !scanWanted) return false;
+    if (--pendingReqs > 0) return false; // another request is still unanswered: wait for it
     opening = null;
     return onScanFailure(e).then(() => false);
   });
@@ -956,11 +978,14 @@ function openScan() {
 async function onScanFailure(e) {
   scanError = e;
   setScanState("failed");
+  // shown at once: getAvailability() may answer late, or never
+  const r = showScanError(e);
+  toast(r.title);
+  if (e && e.name !== "NotFoundError") return;
   let available;
   try { available = navigator.bluetooth.getAvailability ? await navigator.bluetooth.getAvailability() : undefined; } catch (x) {}
-  if (scanError !== e || !scanWanted) return; // superseded meanwhile
-  const r = showScanError(e, { available });
-  toast(r.title);
+  if (scanError !== e || !scanWanted || scanState !== "failed" || available === undefined) return; // superseded meanwhile
+  showScanError(e, { available }); // "Bluetooth désactivé" or "Android refuse…" depends on it
 }
 const errText = e => (e && e.name ? e.name : "Error") + (e && e.message ? ": " + e.message : "");
 /* ---- Explaining why the scan did not start: the exact browser error, in French, with what to do.
@@ -968,18 +993,20 @@ const errText = e => (e && e.name ? e.name : "Error") + (e && e.message ? ": " +
 const PAGE_URL = "https://yerpj.github.io/bthome_quick_scanner/";
 const SITE_SETTINGS = "dans Chrome, touche l'icône à gauche de l'adresse (réglages du site) → <b>Autorisations</b> → <b>Réinitialiser les autorisations</b> (ou Chrome → ⋮ → Paramètres → <b>Paramètres des sites</b> → Bluetooth / Recherche Bluetooth → retire ce site des sites bloqués)";
 const FLAG_STEP = "ouvre <code>chrome://flags/#enable-experimental-web-platform-features</code>, choisis <b>Enabled</b>, puis relance Chrome (une mise à jour de Chrome peut l'avoir remis à zéro)";
-// "tap": a touch is enough to retry; "retry": the user must change something, then press "Réessayer"
+// "again": nothing to fix, pressing the button again is enough (gesture missing, prompt closed without an answer):
+// shown in orange, like an interruption; "retry": the user must change something, then press "Réessayer"
 function scanErrorKind(e) {
-  return e && e.name === "SecurityError" && /user gesture/i.test(String(e.message || "")) ? "tap" : "retry";
+  const name = e && e.name, msg = String((e && e.message) || "");
+  return (name === "SecurityError" && /user gesture/i.test(msg)) || (name === "InvalidStateError" && /prompt/i.test(msg)) ? "again" : "retry";
 }
 function explainScanError(e, ctx = {}) {
   const name = (e && e.name) || "Error", msg = String((e && e.message) || "");
   const android = ctx.android ?? ANDROID;
   const r = { title: "L'écoute n'a pas démarré", body: "", steps: [], perm: false, kind: scanErrorKind(e) };
   if (name === "SecurityError" && /user gesture/i.test(msg)) {
-    r.title = "Touche l'écran pour (re)lancer l'écoute";
-    r.body = "Chrome n'autorise une page à démarrer l'écoute Bluetooth qu'au moment où l'on touche l'écran.";
-    r.steps = ["Touche n'importe où sur la page, ou le bouton <b>Réessayer</b>."];
+    r.title = "Touche Réessayer pour lancer l'écoute";
+    r.body = "Chrome n'autorise une page à démarrer l'écoute Bluetooth qu'au moment où l'on touche un de ses boutons.";
+    r.steps = ["Touche <b>Réessayer</b>, puis <b>Autoriser</b> si Chrome le demande."];
   } else if (name === "SecurityError" && /permissions policy/i.test(msg)) {
     r.body = "La page est affichée à l'intérieur d'une autre page qui lui interdit le Bluetooth.";
     r.steps = [`Ouvre la page directement : <b>${PAGE_URL}</b>`];
@@ -1055,23 +1082,57 @@ function explainScanError(e, ctx = {}) {
 }
 const scanErr = document.getElementById("scanErr");
 function showScanError(e, ctx) {
+  silenceShown = false;
   const r = explainScanError(e, ctx);
   document.getElementById("seTitle").textContent = r.title;
   document.getElementById("seBody").innerHTML = `<p>${r.body}</p>` + (r.steps.length ? `<ol>${r.steps.map(s => `<li>${s}</li>`).join("")}</ol>` : "");
   document.getElementById("seExact").textContent = "Erreur exacte du navigateur : " + errText(e);
   document.getElementById("scanPerm").hidden = !(r.perm && navigator.bluetooth && navigator.bluetooth.requestDevice);
-  scanErr.classList.toggle("paused", r.kind === "tap");
+  scanErr.classList.toggle("paused", r.kind === "again");
+  document.getElementById("scanRetry").textContent = "Réessayer";
   scanErr.hidden = false;
   return r;
 }
-function hideScanError() { scanErr.hidden = true; }
-// the scan stopped without any browser error: say so, and that a touch restarts it
+function hideScanError() { scanErr.hidden = true; silenceShown = false; }
+// the scan still runs for Chrome but nothing arrives any more after 20 min: say so, and offer to renew it.
+// Nothing is renewed without the button (a renewal on an unrelated touch used to cut a working scan).
+function showSilence(sec) {
+  if (silenceShown) return; // role="alert": written once, not re-announced at every watchdog pass
+  document.getElementById("seTitle").textContent = `Aucun paquet depuis ${sec} s`;
+  document.getElementById("seBody").innerHTML = "<p>L'écoute tourne depuis plus de 20 min et plus rien n'arrive. " +
+    "Android bride peut-être la recherche Bluetooth (après 30 min sans filtre), ou les capteurs se sont tus.</p>" +
+    "<ol><li>Touche <b>Relancer l'écoute</b> pour renouveler la recherche.</li></ol>";
+  document.getElementById("seExact").textContent = `Aucune erreur du navigateur : BluetoothLEScan.active = true, dernier paquet il y a ${sec} s.`;
+  document.getElementById("scanPerm").hidden = true;
+  document.getElementById("scanRetry").textContent = "Relancer l'écoute";
+  scanErr.classList.add("paused");
+  scanErr.hidden = false;
+  silenceShown = true;
+}
+// the scan stopped without any browser error: say so, and how to restart it. A touch elsewhere on the page does
+// not restart it (see DIAGNOSTIC.md): only the button does, and Chrome will usually ask for permission again.
 function showScanPaused(why, exact) {
-  document.getElementById("seTitle").textContent = "Écoute interrompue : touche l'écran pour la relancer";
-  document.getElementById("seBody").innerHTML = `<p>${why} Chrome n'autorise une page à relancer l'écoute Bluetooth ` +
-    "qu'au moment où l'on touche l'écran.</p><ol><li>Touche n'importe où sur la page.</li></ol>";
+  silenceShown = false;
+  document.getElementById("seTitle").textContent = "Écoute interrompue";
+  document.getElementById("seBody").innerHTML = `<p>${why}</p><ol><li>Touche <b>Relancer l'écoute</b>.</li>` +
+    "<li>Si Chrome demande l'autorisation de rechercher les appareils Bluetooth, touche <b>Autoriser</b> : " +
+    "Chrome l'oublie chaque fois que la page passe en arrière-plan.</li></ol>";
   document.getElementById("seExact").textContent = "Aucune erreur du navigateur : " + exact;
   document.getElementById("scanPerm").hidden = true;
+  document.getElementById("scanRetry").textContent = "Relancer l'écoute";
+  scanErr.classList.add("paused");
+  scanErr.hidden = false;
+}
+// a (re)start was sent and Chrome has not answered yet: after a return to the page it shows its permission prompt
+function showScanStarting(relaunched) {
+  silenceShown = false;
+  document.getElementById("seTitle").textContent = relaunched ? "Relance demandée à Chrome…" : "En attente de la réponse de Chrome…";
+  document.getElementById("seBody").innerHTML = "<p>Si Chrome demande l'autorisation de rechercher les appareils Bluetooth, " +
+    "touche <b>Autoriser</b>. Les paquets reviendront dès qu'il aura accepté.</p>" +
+    "<ol><li>Rien ne s'affiche après quelques secondes ? Touche de nouveau <b>Relancer l'écoute</b>.</li></ol>";
+  document.getElementById("seExact").textContent = "Demande envoyée (requestLEScan), en attente de la réponse de Chrome.";
+  document.getElementById("scanPerm").hidden = true;
+  document.getElementById("scanRetry").textContent = "Relancer l'écoute";
   scanErr.classList.add("paused");
   scanErr.hidden = false;
 }
@@ -1091,7 +1152,20 @@ document.getElementById("scanPerm").onclick = async () => {
     "Touche <b>Réessayer</b> pour démarrer l'écoute. Si la même erreur revient, suis les étapes dans les paramètres Android.</p>";
   document.getElementById("scanPerm").hidden = true;
 };
-document.getElementById("scanRetry").onclick = () => { if (!scanWanted) startScan(); else openScan(); };
+// "Réessayer" / "Relancer l'écoute". If a request is still unanswered after a few seconds (prompt hidden, lost, or
+// Chrome silent), another one is sent; the first one Chrome accepts wins. A tap sooner than that only says that a
+// request is already waiting for Chrome (never a silent no-op).
+const RELAUNCH_MIN_MS = 3000;
+function relaunch() {
+  if (!scanWanted) return startScan();
+  if (!opening) return openScan();
+  if (Date.now() - openingAt < RELAUNCH_MIN_MS) {
+    toast("Demande déjà envoyée à Chrome : réponds-lui (Autoriser), ou retouche ce bouton dans quelques secondes.");
+    return opening;
+  }
+  return sendScanRequest();
+}
+document.getElementById("scanRetry").onclick = relaunch;
 function releaseAwake() { const l = wakeLock; wakeLock = null; try { l && l.release(); } catch (e) {} }
 let awakeAsk = null; // one wake lock request at a time
 async function keepAwake() {
@@ -1106,7 +1180,7 @@ async function keepAwake() {
   } catch (e) {} finally { awakeAsk = null; }
 }
 function stopScan() {
-  scanWanted = false; scanError = null; hideScanError(); scanGen++; opening = null;
+  scanWanted = false; scanError = null; hideScanError(); scanGen++; opening = null; pendingReqs = 0;
   try { scanHandle && scanHandle.stop(); } catch (e) {}
   scanHandle = null; setScanState("idle");
   releaseAwake();
@@ -1122,26 +1196,32 @@ bScan.onclick = () => scanWanted ? stopScan() : startScan();
 // Watchdog. Chrome only starts a scan during a user gesture (transient activation, checked by the renderer and
 // again by the browser), so a timer can never reopen it by itself: requestLEScan would fail with SecurityError.
 // The watchdog therefore notices a scan that stopped (return to the page, lost focus, Bluetooth turned off,
-// inactive scan) and reopens it as soon as there is a gesture: at the next touch anywhere on the page, or right
-// away if the user just touched it. Every 20 min the scan is renewed the same way.
-const gestureNow = () => !!(navigator.userActivation && navigator.userActivation.isActive);
-const renewDue = () => scanState === "active" && Date.now() - scanStart >= RESTART_MS;
+// inactive scan), says so, and leaves the restart to the "Relancer l'écoute" button. It never restarts the scan on
+// a touch elsewhere: that failed on the phone, and after a return Chrome shows its permission prompt again, which
+// must not pop up while the user opens a card or moves it.
 // Chromium drops the scan clients of a hidden page (WebBluetoothServiceImpl::OnVisibilityChanged) or of a tab
-// that lost focus, while BluetoothLEScan.active stays true. Hidden: the scan is lost. Lost focus: it is presumed
-// lost unless a packet arrives within BLUR_GRACE_MS.
+// that lost focus (OnWebContentsLostFocus), and forgets the scanning permission. The page normally sees
+// BluetoothLEScan.active = false. In case it does not: hidden = the scan is lost; lost focus = it is presumed lost
+// unless a packet arrives within BLUR_GRACE_MS.
 function markLost(hard) {
   if (scanState !== "active") return;
   if (!lostAt) lostAt = Date.now();
   lostHard = lostHard || hard;
 }
 function pause(why, exact) {
-  try { scanHandle && scanHandle.stop(); } catch (e) {}
-  scanHandle = null; lostAt = 0; lostHard = false;
+  if (opening) { scanGen++; opening = null; pendingReqs = 0; } // pending requests abandoned: late answers ignored
+  // only "Arrêter" stops listening: a scan Chrome still reports active is kept, and if its packets arrive, listening
+  // resumes (onAdv). An inactive one is dropped. "Relancer l'écoute" stops it before opening a new one.
+  if (!scanRunning()) scanHandle = null;
+  lostAt = 0; lostHard = false;
   setScanState("paused");
   showScanPaused(why, exact);
 }
 function checkScan() {
   if (!scanWanted || scanState !== "active") return;
+  const now = Date.now();
+  if (listenSince && now - listenSince >= RESTART_MS && lastAdvAt && now - Math.max(lastAdvAt, scanStart) >= SILENCE_MS && scanRunning() && !lostAt)
+    showSilence(Math.round((now - Math.max(lastAdvAt, scanStart)) / 1000));
   if (lostAt && !lostHard && lastAdvAt > lostAt) lostAt = 0; // packets still arrive: the scan is alive
   if (!scanRunning()) pause("Le scan Bluetooth s'est arrêté (arrêt par Android ou par Chrome).",
     "le scan Bluetooth est inactif (BluetoothLEScan.active = false).");
@@ -1151,9 +1231,9 @@ function checkScan() {
     "Chrome retire l'écoute Bluetooth d'un onglet qui perd le focus.");
 }
 setInterval(() => {
-  if (!scanWanted || opening || document.visibilityState !== "visible") return;
+  if (!scanWanted || document.visibilityState !== "visible") return;
+  if (opening) { if (scanErr.hidden && Date.now() - openingAt >= NO_ANSWER_MS) showScanStarting(false); return; }
   checkScan();
-  if ((scanState === "paused" || renewDue()) && gestureNow()) openScan();
 }, 3000);
 document.addEventListener("visibilitychange", () => {
   if (!scanWanted) return;
@@ -1165,19 +1245,9 @@ addEventListener("focus", () => { if (scanWanted) checkScan(); });
 // Bluetooth turned off while listening: say so instead of claiming to listen
 if (navigator.bluetooth && navigator.bluetooth.addEventListener) navigator.bluetooth.addEventListener("availabilitychanged", ev => {
   if (!scanWanted || ev.value !== false || (scanState !== "active" && scanState !== "starting")) return;
-  pause("Le Bluetooth a été désactivé : active-le, puis touche l'écran pour relancer l'écoute.",
+  pause("Le Bluetooth a été désactivé : active-le, puis relance l'écoute.",
     "événement availabilitychanged (Bluetooth indisponible).");
 });
-// any touch on the page is a gesture Chrome accepts: use it to (re)open the scan when needed
-// (after an error that needs the user to change a setting, only "Réessayer" retries: no prompt at every touch)
-function onGesture(e) {
-  if (!scanWanted || opening || e.target.closest && e.target.closest("#bScan, #scanRetry, #scanPerm")) return;
-  checkScan();
-  const tapFixes = scanState === "failed" && scanError && scanErrorKind(scanError) === "tap";
-  if (scanState === "paused" || tapFixes || renewDue()) openScan();
-}
-document.addEventListener("click", onGesture, true);
-document.addEventListener("keydown", onGesture, true);
 
 const SCAN_WORDS = { idle: "à l'arrêt", starting: "démarrage…", active: "écoute", paused: "interrompue" };
 function updateStat() {
